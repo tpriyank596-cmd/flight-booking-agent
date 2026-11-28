@@ -1,6 +1,6 @@
 /**
  * Raw 16-bit PCM audio capture (16kHz mono) and gapless playback (24kHz mono)
- * for the Gemini Live API.
+ * for the live voice relay (NVIDIA Riva speech services on the backend).
  */
 
 export function downsampleFloat32(
@@ -79,13 +79,14 @@ export class LiveAudioPlaybackQueue {
     }
   }
 
-  public enqueuePcm24kBase64(base64: string, onEmpty?: () => void): void {
+  /** Plays 16-bit mono PCM. The browser resamples if sampleRate differs from the context. */
+  public enqueuePcmBase64(base64: string, sampleRate = 24000, onEmpty?: () => void): void {
     if (!this.ctx || !this.analyser) return;
 
     const samples = pcm16Base64ToFloat32(base64);
     if (samples.length === 0) return;
 
-    const audioBuffer = this.ctx.createBuffer(1, samples.length, 24000);
+    const audioBuffer = this.ctx.createBuffer(1, samples.length, sampleRate);
     audioBuffer.copyToChannel(samples, 0);
 
     const source = this.ctx.createBufferSource();

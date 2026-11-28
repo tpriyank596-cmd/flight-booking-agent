@@ -147,7 +147,9 @@ export function BookingsTableView({
                       </span>
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-semibold text-slate-900 whitespace-nowrap tabular-nums">
-                      ${b.totalPrice.toLocaleString('en-US')}
+                      {b.currency && b.currency !== 'USD'
+                        ? `${b.totalPrice.toLocaleString('en-US')} ${b.currency}`
+                        : `$${b.totalPrice.toLocaleString('en-US')}`}
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap">
                       {b.status === 'Confirmed' ? (

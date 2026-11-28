@@ -18,6 +18,9 @@ from .booking_engine import (
     get_all_bookings,
     get_booking_tool_declarations,
     get_missing_required_fields,
+    NON_BLOCKING_TOOLS,
+    note_agent_output,
+    note_user_input,
 )
 from .flight_catalog import find_flight_by_id_or_number
 
@@ -82,6 +85,13 @@ async def handle_live_voice_websocket(websocket: WebSocket) -> None:
     )
 
     stop_event = asyncio.Event()
+    tool_lock = asyncio.Lock()
+
+    async def run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        # Tools may call Duffel over HTTP: run them in a thread so audio keeps
+        # flowing, one at a time so they never edit the session state together.
+        async with tool_lock:
+            return await asyncio.to_thread(execute_booking_tool, session_state, name, args)
 
     try:
         async with client.aio.live.connect(
@@ -112,6 +122,7 @@ async def handle_live_voice_websocket(websocket: WebSocket) -> None:
                                     content.input_transcription
                                     and content.input_transcription.text
                                 ):
+                                    note_user_input(session_state)
                                     await _safe_send_json(
                                         websocket,
                                         {
@@ -124,6 +135,7 @@ async def handle_live_voice_websocket(websocket: WebSocket) -> None:
                                     content.output_transcription
                                     and content.output_transcription.text
                                 ):
+                                    note_agent_output(session_state)
                                     await _safe_send_json(
                                         websocket,
                                         {
@@ -179,9 +191,7 @@ async def handle_live_voice_websocket(websocket: WebSocket) -> None:
                                 for call in tool_call.function_calls:
                                     call_name = call.name or "update_booking_draft"
                                     call_args = dict(call.args or {})
-                                    outcome = execute_booking_tool(
-                                        session_state, call_name, call_args
-                                    )
+                                    outcome = await run_tool(call_name, call_args)
 
                                     payload: dict[str, Any] = {
                                         "type": "tool_activity",
@@ -201,13 +211,22 @@ async def handle_live_voice_websocket(websocket: WebSocket) -> None:
 
                                     await _safe_send_json(websocket, payload)
 
+                                    # Scheduling only applies to non-blocking tools; the
+                                    # blocking ones are answered before the model speaks.
+                                    scheduling_kwargs: dict[str, Any] = (
+                                        {
+                                            "scheduling": types.FunctionResponseScheduling.WHEN_IDLE
+                                        }
+                                        if call_name in NON_BLOCKING_TOOLS
+                                        else {}
+                                    )
                                     await session.send_tool_response(
                                         function_responses=[
                                             types.FunctionResponse(
                                                 id=call.id,
                                                 name=call_name,
                                                 response=outcome["response"],
-                                                scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+                                                **scheduling_kwargs,
                                             )
                                         ]
                                     )
@@ -271,6 +290,7 @@ async def handle_live_voice_websocket(websocket: WebSocket) -> None:
                         if msg_type == "text":
                             user_text = parsed.get("text")
                             if isinstance(user_text, str) and user_text.strip():
+                                note_user_input(session_state)
                                 await session.send_client_content(
                                     turns=types.Content(
                                         role="user",
@@ -294,8 +314,7 @@ async def handle_live_voice_websocket(websocket: WebSocket) -> None:
                             ) or find_flight_by_id_or_number(flight_id)
 
                             if flight:
-                                outcome = execute_booking_tool(
-                                    session_state,
+                                outcome = await run_tool(
                                     "update_booking_draft",
                                     {"selectedFlightId": flight["id"]},
                                 )
@@ -355,6 +374,8 @@ async def handle_live_voice_websocket(websocket: WebSocket) -> None:
                             session_state.confirmation_prepared = False
                             session_state.confirmation_summary = None
                             session_state.ui_confirmed = False
+                            session_state.readback_started = False
+                            session_state.user_replied_after_readback = False
                             await _safe_send_json(
                                 websocket,
                                 {

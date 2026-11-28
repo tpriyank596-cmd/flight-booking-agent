@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import copy
+import logging
 import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from google.genai import types
 
+from . import duffel_client
 from .flight_catalog import (
     find_flight_by_id_or_number,
+    remember_flights,
+    find_known_airport,
     resolve_airport,
     search_flight_inventory,
+    served_cities,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -26,7 +33,31 @@ class SessionBookingState:
     confirmation_prepared: bool = False
     confirmation_summary: dict[str, Any] | None = None
     ui_confirmed: bool = False
+    # Server-side evidence that the traveler answered the readback. book_flight
+    # needs this (or ui_confirmed); the model's own userConfirmed flag is not enough.
+    readback_started: bool = False
+    user_replied_after_readback: bool = False
     tool_history: list[dict[str, Any]] = field(default_factory=list)
+
+
+def note_agent_output(state: SessionBookingState) -> None:
+    """Call when the agent speaks/writes. After a prepared confirmation this is the readback."""
+    if state.confirmation_prepared:
+        state.readback_started = True
+
+
+def note_user_input(state: SessionBookingState) -> None:
+    """Call when the traveler speaks or types."""
+    if state.confirmation_prepared and state.readback_started:
+        state.user_replied_after_readback = True
+
+
+def _invalidate_confirmation(state: SessionBookingState) -> None:
+    state.confirmation_prepared = False
+    state.confirmation_summary = None
+    state.ui_confirmed = False
+    state.readback_started = False
+    state.user_replied_after_readback = False
 
 
 # In-memory confirmed bookings registry for the running Python server
@@ -193,7 +224,9 @@ REQUIRED INFORMATION TO COLLECT BEFORE CONFIRMING:
 
 STRICT 4-STAGE WORKFLOW:
 - Stage 1 (Gather & Track): Greet the traveler warmly and ask how you can help with their flight. Ask only 1 to 2 natural questions per turn. Every time the traveler provides new trip or passenger details, call `update_booking_draft` so their live booking dossier updates immediately.
-- Stage 2 (Search & Choose): As soon as you know origin and destination (and ideally trip type, date, and cabin class), call `search_flights`. Briefly present the top 2 to 3 matching options (flight number, departure/arrival time, nonstop vs stops, and price) and ask which flight they want to select. When they pick one, call `update_booking_draft` with `selectedFlightId`.
+- Stage 2 (Search & Choose): Once you know origin, destination, trip type, departure date (and return date for a round trip), passenger count and cabin class, call `search_flights` with them. Flights and prices are live airline offers, so a search needs real dates. Briefly present the top 2 to 3 options (airline, flight number, departure/arrival time, nonstop vs stops, and price in the currency returned) and ask which one they want. When they pick one, call `update_booking_draft` with `selectedFlightId`.
+  * If a search returns no flights or an error, say so plainly and offer other dates, cabin, or allowing stops. Never make up an alternative.
+  * Offers are priced for the exact dates, passenger count and cabin searched. If the traveler changes any of those, search again. If `prepare_booking_confirmation` returns `offer_expired` or `search_again`, explain that the fare changed, search again and let them choose.
 - Stage 3 (Traveler Details): Collect the passenger's full legal name, email address, and optional seat preference (Window or Aisle) and checked bags. Call `update_booking_draft` as you collect them.
 - Stage 4 (Mandatory Readback & Explicit Confirmation before Booking):
   * Once ALL required fields are collected, call `prepare_booking_confirmation`.
@@ -201,215 +234,352 @@ STRICT 4-STAGE WORKFLOW:
   * Explicitly ask: "Please confirm if all of these details are correct and if you would like me to book this flight now."
   * NEVER call `book_flight` until AFTER `prepare_booking_confirmation` succeeds AND the traveler explicitly confirms (e.g., "yes", "confirm", "go ahead and book it").
   * If the traveler asks to change any detail during confirmation, update it via `update_booking_draft`, call `prepare_booking_confirmation` again, and re-confirm before booking.
-  * Once confirmed, call `book_flight` with `userConfirmed: true`, then congratulate them and read out their 6-character PNR booking reference, e-ticket number, assigned seat(s), and departure gate.
+  * Once confirmed, call `book_flight` with `userConfirmed: true`, then congratulate them and read out their 6-character booking reference and assigned seat(s). If `book_flight` returns a `note`, follow it exactly (for live offers: say it is a reservation reference and the airline ticket is not issued yet). Only mention a gate if one is returned and it is not "TBA".
 
 CONVERSATION STYLE:
 - Warm, composed, concise airline concierge tone. Keep turns brief (2–3 spoken sentences) unless reading back the final confirmation summary.
 - Never invent flight numbers or prices — always use the results returned by `search_flights` and `prepare_booking_confirmation`.
-- Speak dates and prices naturally (e.g., "December twelfth" and "six hundred forty-two dollars")."""
+- Speak dates and prices naturally in the currency the tool returned (e.g., "December twelfth" and "six hundred forty-two dollars" or "five hundred twelve pounds")."""
 
 
-def get_booking_tool_declarations(non_blocking: bool) -> list[types.FunctionDeclaration]:
-    behavior_kwargs: dict[str, Any] = (
-        {"behavior": types.Behavior.NON_BLOCKING} if non_blocking else {}
-    )
+# Tool definitions in the OpenAI-compatible format used by NVIDIA's chat API.
+BOOKING_TOOLS: list[dict[str, Any]] = [   {   'type': 'function',
+        'function': {   'name': 'update_booking_draft',
+                        'description': 'Updates the traveler booking dossier with any newly '
+                                       'collected trip or passenger details. Call this '
+                                       'incrementally whenever the traveler shares route, dates, '
+                                       'passengers, cabin class, chosen flight, name, email, seat '
+                                       'preference, or bags.',
+                        'parameters': {   'type': 'object',
+                                          'properties': {   'origin': {   'type': 'string',
+                                                                          'description': 'Departure '
+                                                                                         'city or '
+                                                                                         '3-letter '
+                                                                                         'IATA '
+                                                                                         'airport '
+                                                                                         'code '
+                                                                                         '(e.g., '
+                                                                                         'New York '
+                                                                                         'or '
+                                                                                         'JFK).'},
+                                                            'destination': {   'type': 'string',
+                                                                               'description': 'Destination '
+                                                                                              'city '
+                                                                                              'or '
+                                                                                              '3-letter '
+                                                                                              'IATA '
+                                                                                              'airport '
+                                                                                              'code '
+                                                                                              '(e.g., '
+                                                                                              'London '
+                                                                                              'or '
+                                                                                              'LHR).'},
+                                                            'tripType': {   'type': 'string',
+                                                                            'description': 'Either '
+                                                                                           '"one-way" '
+                                                                                           'or '
+                                                                                           '"round-trip".'},
+                                                            'departureDate': {   'type': 'string',
+                                                                                 'description': 'Departure '
+                                                                                                'date '
+                                                                                                'in '
+                                                                                                'YYYY-MM-DD '
+                                                                                                'format.'},
+                                                            'returnDate': {   'type': 'string',
+                                                                              'description': 'Return '
+                                                                                             'date '
+                                                                                             'in '
+                                                                                             'YYYY-MM-DD '
+                                                                                             'format '
+                                                                                             '(only '
+                                                                                             'for '
+                                                                                             'round-trip).'},
+                                                            'passengers': {   'type': 'integer',
+                                                                              'description': 'Number '
+                                                                                             'of '
+                                                                                             'passengers '
+                                                                                             'traveling '
+                                                                                             '(1 '
+                                                                                             'to '
+                                                                                             '9).'},
+                                                            'cabinClass': {   'type': 'string',
+                                                                              'description': 'Cabin '
+                                                                                             'class: '
+                                                                                             'Economy, '
+                                                                                             'Premium '
+                                                                                             'Economy, '
+                                                                                             'Business, '
+                                                                                             'or '
+                                                                                             'First.'},
+                                                            'selectedFlightId': {   'type': 'string',
+                                                                                    'description': 'Flight '
+                                                                                                   'ID '
+                                                                                                   'or '
+                                                                                                   'flight '
+                                                                                                   'number '
+                                                                                                   'selected '
+                                                                                                   'by '
+                                                                                                   'the '
+                                                                                                   'traveler '
+                                                                                                   'from '
+                                                                                                   'search_flights.'},
+                                                            'passengerName': {   'type': 'string',
+                                                                                 'description': 'Primary '
+                                                                                                'passenger '
+                                                                                                'full '
+                                                                                                'legal '
+                                                                                                'name.'},
+                                                            'passengerEmail': {   'type': 'string',
+                                                                                  'description': 'Email '
+                                                                                                 'address '
+                                                                                                 'for '
+                                                                                                 'booking '
+                                                                                                 'confirmation '
+                                                                                                 'and '
+                                                                                                 'e-ticket.'},
+                                                            'passengerPhone': {   'type': 'string',
+                                                                                  'description': 'Optional '
+                                                                                                 'phone '
+                                                                                                 'number '
+                                                                                                 'for '
+                                                                                                 'flight '
+                                                                                                 'notifications.'},
+                                                            'seatPreference': {   'type': 'string',
+                                                                                  'description': 'Seat '
+                                                                                                 'preference: '
+                                                                                                 'Window, '
+                                                                                                 'Aisle, '
+                                                                                                 'Middle, '
+                                                                                                 'or '
+                                                                                                 'No '
+                                                                                                 'preference.'},
+                                                            'checkedBags': {   'type': 'integer',
+                                                                               'description': 'Number '
+                                                                                              'of '
+                                                                                              'checked '
+                                                                                              'bags '
+                                                                                              '(0 '
+                                                                                              'to '
+                                                                                              '4).'},
+                                                            'specialRequests': {   'type': 'string',
+                                                                                   'description': 'Optional '
+                                                                                                  'meal '
+                                                                                                  'or '
+                                                                                                  'accessibility '
+                                                                                                  'requests.'}}}}},
+    {   'type': 'function',
+        'function': {   'name': 'search_flights',
+                        'description': 'Searches flights for a route. With live data (Duffel) it '
+                                       'needs the departure date (and return date for round trips) '
+                                       'and returns real airline offers with prices for the '
+                                       'requested passengers and cabin. Returns flight IDs, flight '
+                                       'numbers, times, stops and fares.',
+                        'parameters': {   'type': 'object',
+                                          'properties': {   'origin': {   'type': 'string',
+                                                                          'description': 'Departure '
+                                                                                         'city or '
+                                                                                         'IATA '
+                                                                                         'code '
+                                                                                         '(e.g., '
+                                                                                         'JFK, San '
+                                                                                         'Francisco).'},
+                                                            'destination': {   'type': 'string',
+                                                                               'description': 'Destination '
+                                                                                              'city '
+                                                                                              'or '
+                                                                                              'IATA '
+                                                                                              'code '
+                                                                                              '(e.g., '
+                                                                                              'LHR, '
+                                                                                              'Tokyo).'},
+                                                            'departureDate': {   'type': 'string',
+                                                                                 'description': 'Departure '
+                                                                                                'date '
+                                                                                                'in '
+                                                                                                'YYYY-MM-DD '
+                                                                                                'format.'},
+                                                            'cabinClass': {   'type': 'string',
+                                                                              'description': 'Preferred '
+                                                                                             'cabin '
+                                                                                             'class '
+                                                                                             '(Economy, '
+                                                                                             'Premium '
+                                                                                             'Economy, '
+                                                                                             'Business, '
+                                                                                             'First).'},
+                                                            'returnDate': {   'type': 'string',
+                                                                              'description': 'Return '
+                                                                                             'date '
+                                                                                             'in '
+                                                                                             'YYYY-MM-DD '
+                                                                                             'format '
+                                                                                             '(round-trip '
+                                                                                             'only).'},
+                                                            'tripType': {   'type': 'string',
+                                                                            'description': 'Either '
+                                                                                           '"one-way" '
+                                                                                           'or '
+                                                                                           '"round-trip".'},
+                                                            'passengers': {   'type': 'integer',
+                                                                              'description': 'Number '
+                                                                                             'of '
+                                                                                             'passengers '
+                                                                                             '(1 '
+                                                                                             'to '
+                                                                                             '9).'},
+                                                            'nonstopOnly': {   'type': 'boolean',
+                                                                               'description': 'Set '
+                                                                                              'true '
+                                                                                              'if '
+                                                                                              'the '
+                                                                                              'traveler '
+                                                                                              'only '
+                                                                                              'wants '
+                                                                                              'nonstop '
+                                                                                              'flights.'}},
+                                          'required': ['origin', 'destination']}}},
+    {   'type': 'function',
+        'function': {   'name': 'prepare_booking_confirmation',
+                        'description': 'Validates that all required booking information has been '
+                                       'collected, locks in the exact itemized total fare (base '
+                                       'fare, baggage, taxes), and displays the confirmation '
+                                       'summary so the agent can read back every detail and ask '
+                                       'the traveler for explicit confirmation before booking.',
+                        'parameters': {   'type': 'object',
+                                          'properties': {   'selectedFlightId': {   'type': 'string',
+                                                                                    'description': 'Selected '
+                                                                                                   'flight '
+                                                                                                   'ID '
+                                                                                                   'or '
+                                                                                                   'flight '
+                                                                                                   'number.'},
+                                                            'departureDate': {   'type': 'string',
+                                                                                 'description': 'Departure '
+                                                                                                'date '
+                                                                                                '(YYYY-MM-DD).'},
+                                                            'returnDate': {   'type': 'string',
+                                                                              'description': 'Return '
+                                                                                             'date '
+                                                                                             '(YYYY-MM-DD) '
+                                                                                             'if '
+                                                                                             'round-trip.'},
+                                                            'tripType': {   'type': 'string',
+                                                                            'description': '"one-way" '
+                                                                                           'or '
+                                                                                           '"round-trip".'},
+                                                            'passengers': {   'type': 'integer',
+                                                                              'description': 'Total '
+                                                                                             'passengers.'},
+                                                            'cabinClass': {   'type': 'string',
+                                                                              'description': 'Cabin '
+                                                                                             'class.'},
+                                                            'passengerName': {   'type': 'string',
+                                                                                 'description': 'Primary '
+                                                                                                'passenger '
+                                                                                                'full '
+                                                                                                'legal '
+                                                                                                'name.'},
+                                                            'passengerEmail': {   'type': 'string',
+                                                                                  'description': 'Contact '
+                                                                                                 'email '
+                                                                                                 'address.'},
+                                                            'seatPreference': {   'type': 'string',
+                                                                                  'description': 'Window, '
+                                                                                                 'Aisle, '
+                                                                                                 'Middle, '
+                                                                                                 'or '
+                                                                                                 'No '
+                                                                                                 'preference.'},
+                                                            'checkedBags': {   'type': 'integer',
+                                                                               'description': 'Number '
+                                                                                              'of '
+                                                                                              'checked '
+                                                                                              'bags.'}}}}},
+    {   'type': 'function',
+        'function': {   'name': 'book_flight',
+                        'description': 'Executes the final flight reservation and issues a '
+                                       'confirmed PNR and e-ticket. MUST ONLY be called AFTER '
+                                       'prepare_booking_confirmation has succeeded AND the '
+                                       'traveler has explicitly confirmed all itinerary details '
+                                       'and total price.',
+                        'parameters': {   'type': 'object',
+                                          'properties': {   'userConfirmed': {   'type': 'boolean',
+                                                                                 'description': 'Must '
+                                                                                                'be '
+                                                                                                'true, '
+                                                                                                'verifying '
+                                                                                                'that '
+                                                                                                'the '
+                                                                                                'traveler '
+                                                                                                'explicitly '
+                                                                                                'confirmed '
+                                                                                                'the '
+                                                                                                'full '
+                                                                                                'readback '
+                                                                                                'summary.'},
+                                                            'selectedFlightId': {   'type': 'string',
+                                                                                    'description': 'Selected '
+                                                                                                   'flight '
+                                                                                                   'ID '
+                                                                                                   'or '
+                                                                                                   'flight '
+                                                                                                   'number.'},
+                                                            'passengerName': {   'type': 'string',
+                                                                                 'description': 'Confirmed '
+                                                                                                'passenger '
+                                                                                                'full '
+                                                                                                'name.'},
+                                                            'passengerEmail': {   'type': 'string',
+                                                                                  'description': 'Confirmed '
+                                                                                                 'passenger '
+                                                                                                 'email '
+                                                                                                 'address.'}},
+                                          'required': ['userConfirmed']}}}]
 
-    return [
-        types.FunctionDeclaration(
-            name="update_booking_draft",
-            description=(
-                "Updates the traveler booking dossier with any newly collected trip or "
-                "passenger details. Call this incrementally whenever the traveler shares "
-                "route, dates, passengers, cabin class, chosen flight, name, email, "
-                "seat preference, or bags."
-            ),
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "origin": types.Schema(
-                        type=types.Type.STRING,
-                        description="Departure city or 3-letter IATA airport code (e.g., New York or JFK).",
-                    ),
-                    "destination": types.Schema(
-                        type=types.Type.STRING,
-                        description="Destination city or 3-letter IATA airport code (e.g., London or LHR).",
-                    ),
-                    "tripType": types.Schema(
-                        type=types.Type.STRING,
-                        description='Either "one-way" or "round-trip".',
-                    ),
-                    "departureDate": types.Schema(
-                        type=types.Type.STRING,
-                        description="Departure date in YYYY-MM-DD format.",
-                    ),
-                    "returnDate": types.Schema(
-                        type=types.Type.STRING,
-                        description="Return date in YYYY-MM-DD format (only for round-trip).",
-                    ),
-                    "passengers": types.Schema(
-                        type=types.Type.INTEGER,
-                        description="Number of passengers traveling (1 to 9).",
-                    ),
-                    "cabinClass": types.Schema(
-                        type=types.Type.STRING,
-                        description="Cabin class: Economy, Premium Economy, Business, or First.",
-                    ),
-                    "selectedFlightId": types.Schema(
-                        type=types.Type.STRING,
-                        description="Flight ID or flight number selected by the traveler from search_flights.",
-                    ),
-                    "passengerName": types.Schema(
-                        type=types.Type.STRING,
-                        description="Primary passenger full legal name.",
-                    ),
-                    "passengerEmail": types.Schema(
-                        type=types.Type.STRING,
-                        description="Email address for booking confirmation and e-ticket.",
-                    ),
-                    "passengerPhone": types.Schema(
-                        type=types.Type.STRING,
-                        description="Optional phone number for flight notifications.",
-                    ),
-                    "seatPreference": types.Schema(
-                        type=types.Type.STRING,
-                        description="Seat preference: Window, Aisle, Middle, or No preference.",
-                    ),
-                    "checkedBags": types.Schema(
-                        type=types.Type.INTEGER,
-                        description="Number of checked bags (0 to 4).",
-                    ),
-                    "specialRequests": types.Schema(
-                        type=types.Type.STRING,
-                        description="Optional meal or accessibility requests.",
-                    ),
-                },
-            ),
-            **behavior_kwargs,
-        ),
-        types.FunctionDeclaration(
-            name="search_flights",
-            description=(
-                "Searches available Meridian Air flights for a given origin and destination. "
-                "Returns flight IDs, flight numbers, times, stops, aircraft, and fares by cabin class."
-            ),
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "origin": types.Schema(
-                        type=types.Type.STRING,
-                        description="Departure city or IATA code (e.g., JFK, San Francisco).",
-                    ),
-                    "destination": types.Schema(
-                        type=types.Type.STRING,
-                        description="Destination city or IATA code (e.g., LHR, Tokyo).",
-                    ),
-                    "departureDate": types.Schema(
-                        type=types.Type.STRING,
-                        description="Departure date in YYYY-MM-DD format.",
-                    ),
-                    "cabinClass": types.Schema(
-                        type=types.Type.STRING,
-                        description="Preferred cabin class (Economy, Premium Economy, Business, First).",
-                    ),
-                    "nonstopOnly": types.Schema(
-                        type=types.Type.BOOLEAN,
-                        description="Set true if the traveler only wants nonstop flights.",
-                    ),
-                },
-                required=["origin", "destination"],
-            ),
-            **behavior_kwargs,
-        ),
-        types.FunctionDeclaration(
-            name="prepare_booking_confirmation",
-            description=(
-                "Validates that all required booking information has been collected, locks in "
-                "the exact itemized total fare (base fare, baggage, taxes), and displays the "
-                "confirmation summary so the agent can read back every detail and ask the "
-                "traveler for explicit confirmation before booking."
-            ),
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "selectedFlightId": types.Schema(
-                        type=types.Type.STRING,
-                        description="Selected flight ID or flight number.",
-                    ),
-                    "departureDate": types.Schema(
-                        type=types.Type.STRING,
-                        description="Departure date (YYYY-MM-DD).",
-                    ),
-                    "returnDate": types.Schema(
-                        type=types.Type.STRING,
-                        description="Return date (YYYY-MM-DD) if round-trip.",
-                    ),
-                    "tripType": types.Schema(
-                        type=types.Type.STRING,
-                        description='"one-way" or "round-trip".',
-                    ),
-                    "passengers": types.Schema(
-                        type=types.Type.INTEGER,
-                        description="Total passengers.",
-                    ),
-                    "cabinClass": types.Schema(
-                        type=types.Type.STRING,
-                        description="Cabin class.",
-                    ),
-                    "passengerName": types.Schema(
-                        type=types.Type.STRING,
-                        description="Primary passenger full legal name.",
-                    ),
-                    "passengerEmail": types.Schema(
-                        type=types.Type.STRING,
-                        description="Contact email address.",
-                    ),
-                    "seatPreference": types.Schema(
-                        type=types.Type.STRING,
-                        description="Window, Aisle, Middle, or No preference.",
-                    ),
-                    "checkedBags": types.Schema(
-                        type=types.Type.INTEGER,
-                        description="Number of checked bags.",
-                    ),
-                },
-            ),
-            **behavior_kwargs,
-        ),
-        types.FunctionDeclaration(
-            name="book_flight",
-            description=(
-                "Executes the final flight reservation and issues a confirmed PNR and e-ticket. "
-                "MUST ONLY be called AFTER prepare_booking_confirmation has succeeded AND the "
-                "traveler has explicitly confirmed all itinerary details and total price."
-            ),
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "userConfirmed": types.Schema(
-                        type=types.Type.BOOLEAN,
-                        description=(
-                            "Must be true, verifying that the traveler explicitly confirmed "
-                            "the full readback summary."
-                        ),
-                    ),
-                    "selectedFlightId": types.Schema(
-                        type=types.Type.STRING,
-                        description="Selected flight ID or flight number.",
-                    ),
-                    "passengerName": types.Schema(
-                        type=types.Type.STRING,
-                        description="Confirmed passenger full name.",
-                    ),
-                    "passengerEmail": types.Schema(
-                        type=types.Type.STRING,
-                        description="Confirmed passenger email address.",
-                    ),
-                },
-                required=["userConfirmed"],
-            ),
-            **behavior_kwargs,
-        ),
-    ]
+
+def get_booking_tools() -> list[dict[str, Any]]:
+    return copy.deepcopy(BOOKING_TOOLS)
+
+
+def _lookup_place(query: str) -> dict[str, str] | None:
+    """A real airport/city for the query: local list first, then Duffel places."""
+    known = find_known_airport(query)
+    if known or not duffel_client.is_enabled():
+        return known
+    try:
+        return duffel_client.lookup_place(query)
+    except duffel_client.DuffelError:
+        logger.warning("Duffel place lookup failed for %r", query, exc_info=True)
+        return None
+
+
+def _resolve_for_draft(query: str) -> dict[str, str]:
+    return _lookup_place(query) or resolve_airport(query)
+
+
+def _parse_date(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        return datetime.strptime(raw.strip(), "%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def _date_problem(departure: Any, return_date: Any, trip_type: str | None) -> str | None:
+    dep = _parse_date(departure)
+    if dep is None:
+        return "Ask the traveler for their departure date (YYYY-MM-DD) before searching."
+    today = datetime.now(timezone.utc).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    if dep < today:
+        return f"The departure date {departure} is in the past. Ask the traveler for a future date."
+    if trip_type == "round-trip":
+        ret = _parse_date(return_date)
+        if ret is None:
+            return "This is a round trip: ask the traveler for their return date before searching."
+        if ret < dep:
+            return "The return date is before the departure date. Ask the traveler to correct it."
+    return None
 
 
 def _apply_draft_updates(state: SessionBookingState, args: dict[str, Any]) -> None:
@@ -417,13 +587,13 @@ def _apply_draft_updates(state: SessionBookingState, args: dict[str, Any]) -> No
 
     origin = args.get("origin")
     if isinstance(origin, str) and origin.strip():
-        resolved = resolve_airport(origin)
+        resolved = _resolve_for_draft(origin)
         d["origin"] = resolved["city"]
         d["originCode"] = resolved["code"]
 
     destination = args.get("destination")
     if isinstance(destination, str) and destination.strip():
-        resolved = resolve_airport(destination)
+        resolved = _resolve_for_draft(destination)
         d["destination"] = resolved["city"]
         d["destinationCode"] = resolved["code"]
 
@@ -494,7 +664,7 @@ def _apply_draft_updates(state: SessionBookingState, args: dict[str, Any]) -> No
         d["specialRequests"] = special.strip()
 
 
-def execute_booking_tool(
+def _execute_booking_tool_unchecked(
     state: SessionBookingState,
     tool_name: str,
     raw_args: dict[str, Any] | None = None,
@@ -508,10 +678,12 @@ def execute_booking_tool(
         return max(1, int((time.perf_counter() - started_at) * 1000))
 
     if tool_name == "update_booking_draft":
+        before = copy.deepcopy(state.draft)
         _apply_draft_updates(state, args)
-        state.confirmation_prepared = False
-        state.confirmation_summary = None
-        state.ui_confirmed = False
+        # Only a real change invalidates a prepared confirmation; re-sending the
+        # same details (common right after the traveler says "yes") must not.
+        if state.draft != before:
+            _invalidate_confirmation(state)
 
         missing = get_missing_required_fields(state.draft)
         selected = state.draft.get("selectedFlight")
@@ -576,11 +748,43 @@ def execute_booking_tool(
             state.tool_history.append(activity)
             return {"response": response, "activity": activity, "eventType": "tool_notice"}
 
-        cabin = (
-            _normalize_cabin_class(args.get("cabinClass"))
-            or state.draft.get("cabinClass")
-            or "Economy"
-        )
+        def search_error(status: str, error: str, summary_text: str, **extra: Any) -> dict[str, Any]:
+            response = {"ok": False, "status": status, "error": error, **extra}
+            activity = {
+                "id": tool_id,
+                "toolName": "search_flights",
+                "timestamp": timestamp,
+                "durationMs": elapsed_ms(),
+                "status": "error",
+                "args": args,
+                "result": response,
+                "summary": summary_text,
+            }
+            state.tool_history.append(activity)
+            return {"response": response, "activity": activity, "eventType": "tool_notice"}
+
+        live = duffel_client.is_enabled()
+        places = {q: (_lookup_place(q) if live else find_known_airport(q)) for q in (origin_arg, dest_arg)}
+        unknown = [q for q, place in places.items() if not place]
+        if unknown:
+            if live:
+                error = (
+                    f"Could not find an airport for: {', '.join(unknown)}. Confirm with the "
+                    "traveler that you heard the city correctly (ask them to spell it if needed). "
+                    "Do not invent flights."
+                )
+            else:
+                error = (
+                    f"Meridian Air does not serve: {', '.join(unknown)}. Tell the traveler, "
+                    "confirm you heard the city correctly, and offer a nearby served city. "
+                    "Do not invent flights."
+                )
+            return search_error(
+                "airport_not_found" if live else "airport_not_served",
+                error,
+                f"Airport not found: {', '.join(unknown)}",
+                **({} if live else {"servedCities": served_cities()}),
+            )
 
         _apply_draft_updates(
             state,
@@ -588,45 +792,90 @@ def execute_booking_tool(
                 "origin": origin_arg,
                 "destination": dest_arg,
                 "departureDate": args.get("departureDate"),
+                "returnDate": args.get("returnDate"),
+                "tripType": args.get("tripType"),
+                "passengers": args.get("passengers"),
                 "cabinClass": args.get("cabinClass"),
             },
         )
+        d = state.draft
+        cabin = d.get("cabinClass") or "Economy"
+        passengers = int(d.get("passengers") or 1)
+        nonstop_only = bool(args.get("nonstopOnly", False))
 
-        flights = search_flight_inventory(
-            origin=origin_arg,
-            destination=dest_arg,
-            cabin_class=cabin,
-            nonstop_only=bool(args.get("nonstopOnly", False)),
-        )
+        if live:
+            problem = _date_problem(d.get("departureDate"), d.get("returnDate"), d.get("tripType"))
+            if problem:
+                return search_error("missing_information", problem, "Flight search needs valid dates")
+            try:
+                flights = duffel_client.search_offers(
+                    origin_code=places[origin_arg]["code"],
+                    destination_code=places[dest_arg]["code"],
+                    departure_date=d["departureDate"],
+                    return_date=d.get("returnDate") if d.get("tripType") == "round-trip" else None,
+                    passengers=passengers,
+                    cabin=cabin,
+                    nonstop_only=nonstop_only,
+                )
+            except duffel_client.DuffelError as exc:
+                logger.warning("Duffel search failed: %s %s", exc.code, exc.message)
+                return search_error(
+                    "search_failed",
+                    f"The live flight search failed ({exc.message}). Apologize and offer to try "
+                    "again or change the dates. Do not invent flights.",
+                    f"Duffel search failed: {exc.code}",
+                )
+        else:
+            flights = search_flight_inventory(
+                origin=origin_arg,
+                destination=dest_arg,
+                cabin_class=cabin,
+                nonstop_only=nonstop_only,
+            )
+
+        remember_flights(flights)
         state.last_search_results = flights
 
-        first_orig = flights[0]["originCode"] if flights else origin_arg
-        first_dest = flights[0]["destinationCode"] if flights else dest_arg
+        first_orig = flights[0]["originCode"] if flights else places[origin_arg]["code"]
+        first_dest = flights[0]["destinationCode"] if flights else places[dest_arg]["code"]
+
+        def flight_for_model(f: dict[str, Any]) -> dict[str, Any]:
+            item = {
+                "id": f["id"],
+                "flightNumber": f["flightNumber"],
+                "airline": f["airline"],
+                "origin": f"{f['originCity']} ({f['originCode']})",
+                "destination": f"{f['destinationCity']} ({f['destinationCode']})",
+                "departureTime": f["departureTime"],
+                "arrivalTime": f["arrivalTime"],
+                "duration": f["duration"],
+                "stops": "Nonstop" if f["stops"] == 0 else f"{f['stops']} stop",
+                "aircraft": f["aircraft"],
+                "currency": f.get("currency", "USD"),
+                "farePerPassenger": f["fares"].get(cabin),
+            }
+            if f.get("source") == "duffel":
+                item["totalForAllPassengers"] = f["totalAmount"]
+                if f.get("connections"):
+                    item["connectsVia"] = f["connections"]
+                if f.get("returnFlight"):
+                    item["returnFlight"] = f["returnFlight"]
+            else:
+                item["allFares"] = f["fares"]
+                item["seatsRemaining"] = f["seatsRemaining"]
+            return item
 
         response = {
             "ok": True,
+            "dataSource": "live (Duffel)" if live else "demo catalog",
             "route": f"{first_orig} -> {first_dest}",
             "cabinClassShown": cabin,
+            "passengers": passengers,
             "flightCount": len(flights),
-            "flights": [
-                {
-                    "id": f["id"],
-                    "flightNumber": f["flightNumber"],
-                    "airline": f["airline"],
-                    "origin": f"{f['originCity']} ({f['originCode']})",
-                    "destination": f"{f['destinationCity']} ({f['destinationCode']})",
-                    "departureTime": f["departureTime"],
-                    "arrivalTime": f["arrivalTime"],
-                    "duration": f["duration"],
-                    "stops": "Nonstop" if f["stops"] == 0 else f"{f['stops']} stop",
-                    "aircraft": f["aircraft"],
-                    "fareForSelectedCabinUsd": f["fares"][cabin],
-                    "allFaresUsd": f["fares"],
-                    "seatsRemaining": f["seatsRemaining"],
-                }
-                for f in flights
-            ],
+            "flights": [flight_for_model(f) for f in flights],
         }
+        if not flights:
+            response["note"] = "No flights found. Offer different dates, cabin or allowing stops."
         activity = {
             "id": tool_id,
             "toolName": "search_flights",
@@ -635,7 +884,8 @@ def execute_booking_tool(
             "status": "success",
             "args": args,
             "result": response,
-            "summary": f"Found {len(flights)} flights for {first_orig} → {first_dest}",
+            "summary": f"Found {len(flights)} flights for {first_orig} → {first_dest}"
+            + (" (live)" if live else ""),
         }
         state.tool_history.append(activity)
         return {
@@ -646,7 +896,11 @@ def execute_booking_tool(
         }
 
     if tool_name == "prepare_booking_confirmation":
+        before = copy.deepcopy(state.draft)
         _apply_draft_updates(state, args)
+        draft_changed = state.draft != before
+        if draft_changed:
+            _invalidate_confirmation(state)
         missing = get_missing_required_fields(state.draft)
         flight = state.draft.get("selectedFlight")
 
@@ -680,16 +934,70 @@ def execute_booking_tool(
         checked_bags = int(d.get("checkedBags") if d.get("checkedBags") is not None else 1)
         seat_preference = d.get("seatPreference") or "No preference"
 
-        one_way_base = flight["fares"][cabin]
-        base_fare_per_passenger = (
-            round(one_way_base * 1.85) if trip_type == "round-trip" else one_way_base
-        )
-        free_bags = 1 if cabin == "Economy" else 2
-        extra_bags = max(0, checked_bags - free_bags)
-        baggage_fee = extra_bags * 45 * passengers
-        subtotal = base_fare_per_passenger * passengers + baggage_fee
-        taxes_and_fees = round(subtotal * 0.115)
-        total_price = subtotal + taxes_and_fees
+        def confirm_blocked(status: str, message: str, summary_text: str) -> dict[str, Any]:
+            _invalidate_confirmation(state)
+            response = {"ok": False, "status": status, "message": message}
+            activity = {
+                "id": tool_id,
+                "toolName": "prepare_booking_confirmation",
+                "timestamp": timestamp,
+                "durationMs": elapsed_ms(),
+                "status": "blocked",
+                "args": args,
+                "result": response,
+                "summary": summary_text,
+            }
+            state.tool_history.append(activity)
+            return {"response": response, "activity": activity, "eventType": "tool_notice"}
+
+        included_bags: int | None = None
+        if flight.get("source") == "duffel":
+            # A live offer is priced for one exact search; it is invalid if the trip changed.
+            sp = flight.get("searchParams") or {}
+            wanted = {
+                "departureDate": d.get("departureDate"),
+                "returnDate": d.get("returnDate") if trip_type == "round-trip" else None,
+                "passengers": passengers,
+                "cabinClass": cabin,
+            }
+            changed = [k for k, v in wanted.items() if sp.get(k) != v]
+            if changed:
+                return confirm_blocked(
+                    "search_again",
+                    f"The selected offer was priced for different {', '.join(changed)}. Call "
+                    "search_flights again with the current details and let the traveler pick again.",
+                    "Confirmation blocked — offer no longer matches the trip",
+                )
+            try:
+                flight = duffel_client.refresh_offer(flight)
+            except duffel_client.DuffelError as exc:
+                return confirm_blocked(
+                    "offer_expired",
+                    f"That fare is no longer available ({exc.message}). Tell the traveler, call "
+                    "search_flights again and offer the new options.",
+                    f"Confirmation blocked — offer refresh failed: {exc.code}",
+                )
+            remember_flights([flight])
+            d["selectedFlight"] = flight
+            currency = flight["currency"]
+            total_price = flight["totalAmount"]
+            taxes_and_fees = flight["taxAmount"]
+            base_fare_per_passenger = round(flight["baseAmount"] / passengers, 2)
+            # Extra bags are not priced via Duffel yet; the fare's own allowance applies.
+            baggage_fee = 0
+            included_bags = flight.get("includedCheckedBags")
+        else:
+            currency = "USD"
+            one_way_base = flight["fares"][cabin]
+            base_fare_per_passenger = (
+                round(one_way_base * 1.85) if trip_type == "round-trip" else one_way_base
+            )
+            free_bags = 1 if cabin == "Economy" else 2
+            extra_bags = max(0, checked_bags - free_bags)
+            baggage_fee = extra_bags * 45 * passengers
+            subtotal = base_fare_per_passenger * passengers + baggage_fee
+            taxes_and_fees = round(subtotal * 0.115)
+            total_price = subtotal + taxes_and_fees
 
         summary: dict[str, Any] = {
             "flight": flight,
@@ -708,10 +1016,15 @@ def execute_booking_tool(
             "baggageFee": baggage_fee,
             "taxesAndFees": taxes_and_fees,
             "totalPrice": total_price,
-            "currency": "USD",
+            "currency": currency,
+            "includedCheckedBags": included_bags,
             "preparedAt": timestamp,
         }
 
+        if not state.confirmation_prepared:
+            # A fresh quote: the traveler has to hear the readback and answer it.
+            state.readback_started = False
+            state.user_replied_after_readback = False
         state.confirmation_prepared = True
         state.confirmation_summary = summary
 
@@ -736,8 +1049,19 @@ def execute_booking_tool(
                 "passengerEmail": summary["passengerEmail"],
                 "seatPreference": seat_preference,
                 "checkedBags": checked_bags,
-                "totalPriceUsd": total_price,
-                "taxesAndFeesUsd": taxes_and_fees,
+                "currency": currency,
+                "totalPrice": total_price,
+                "taxesAndFees": taxes_and_fees,
+                **(
+                    {"returnFlight": flight["returnFlight"]}
+                    if flight.get("returnFlight")
+                    else {}
+                ),
+                **(
+                    {"checkedBagsIncludedInFare": included_bags}
+                    if included_bags is not None
+                    else {}
+                ),
             },
             "instruction": (
                 "Read back EVERY itinerary detail and the total price clearly to the traveler, "
@@ -754,7 +1078,7 @@ def execute_booking_tool(
             "args": args,
             "result": response,
             "summary": (
-                f"Locked quote ${total_price:,} USD for {flight['flightNumber']} — "
+                f"Locked quote {total_price:,} {currency} for {flight['flightNumber']} — "
                 "awaiting user confirmation"
             ),
         }
@@ -767,53 +1091,60 @@ def execute_booking_tool(
         }
 
     if tool_name == "book_flight":
-        _apply_draft_updates(state, args)
-        user_confirmed = bool(args.get("userConfirmed")) or state.ui_confirmed
+        # book_flight never edits the draft: it books exactly the prepared summary.
+        def blocked(error: str, summary_text: str) -> dict[str, Any]:
+            response = {"ok": False, "status": "confirmation_required", "error": error}
+            activity = {
+                "id": tool_id,
+                "toolName": "book_flight",
+                "timestamp": timestamp,
+                "durationMs": elapsed_ms(),
+                "status": "blocked",
+                "args": args,
+                "result": response,
+                "summary": summary_text,
+            }
+            state.tool_history.append(activity)
+            return {"response": response, "activity": activity, "eventType": "tool_notice"}
 
         if not state.confirmation_prepared or not state.confirmation_summary:
-            response = {
-                "ok": False,
-                "status": "confirmation_required",
-                "error": (
-                    "Booking blocked: you MUST call prepare_booking_confirmation first, "
-                    "read all itinerary details and total price to the traveler, and obtain "
-                    "their explicit confirmation before calling book_flight."
-                ),
-            }
-            activity = {
-                "id": tool_id,
-                "toolName": "book_flight",
-                "timestamp": timestamp,
-                "durationMs": elapsed_ms(),
-                "status": "blocked",
-                "args": args,
-                "result": response,
-                "summary": "Blocked book_flight — confirmation summary was not prepared first",
-            }
-            state.tool_history.append(activity)
-            return {"response": response, "activity": activity, "eventType": "tool_notice"}
+            return blocked(
+                "Booking blocked: you MUST call prepare_booking_confirmation first, "
+                "read all itinerary details and total price to the traveler, and obtain "
+                "their explicit confirmation before calling book_flight.",
+                "Blocked book_flight — confirmation summary was not prepared first",
+            )
 
-        if not user_confirmed:
-            response = {
-                "ok": False,
-                "status": "confirmation_required",
-                "error": (
+        flight_ref = args.get("selectedFlightId")
+        if isinstance(flight_ref, str) and flight_ref.strip():
+            prepared_flight = state.confirmation_summary["flight"]
+            ref = "".join(flight_ref.lower().split())
+            if ref not in (
+                prepared_flight["id"].lower(),
+                "".join(prepared_flight["flightNumber"].lower().split()),
+            ):
+                return blocked(
+                    f"Booking blocked: {flight_ref} is not the flight in the prepared "
+                    f"confirmation ({prepared_flight['flightNumber']}). If the traveler wants "
+                    "a different flight, update the draft, prepare the confirmation again "
+                    "and read it back.",
+                    "Blocked book_flight — flight differs from the prepared confirmation",
+                )
+
+        if not state.ui_confirmed:
+            if not state.user_replied_after_readback:
+                return blocked(
+                    "Booking blocked: the traveler has not replied since the confirmation "
+                    "was prepared. Read back the full summary and total price, ask them to "
+                    "confirm, and wait for their answer before calling book_flight.",
+                    "Blocked book_flight — traveler has not answered the readback yet",
+                )
+            if not args.get("userConfirmed"):
+                return blocked(
                     "Booking blocked: userConfirmed must be true after the traveler "
-                    "explicitly confirms the readback summary."
-                ),
-            }
-            activity = {
-                "id": tool_id,
-                "toolName": "book_flight",
-                "timestamp": timestamp,
-                "durationMs": elapsed_ms(),
-                "status": "blocked",
-                "args": args,
-                "result": response,
-                "summary": "Blocked book_flight — explicit traveler confirmation required",
-            }
-            state.tool_history.append(activity)
-            return {"response": response, "activity": activity, "eventType": "tool_notice"}
+                    "explicitly confirms the readback summary.",
+                    "Blocked book_flight — explicit traveler confirmation required",
+                )
 
         s = state.confirmation_summary
         pnr = _generate_pnr()
@@ -854,9 +1185,7 @@ def execute_booking_tool(
 
         _confirmed_bookings_store.insert(0, booking)
 
-        state.confirmation_prepared = False
-        state.confirmation_summary = None
-        state.ui_confirmed = False
+        _invalidate_confirmation(state)
 
         response = {
             "ok": True,
@@ -874,8 +1203,15 @@ def execute_booking_tool(
             "seatAssignments": booking["seatAssignments"],
             "passengerName": booking["passengerName"],
             "passengerEmail": booking["passengerEmail"],
-            "totalChargedUsd": booking["totalPrice"],
+            "totalCharged": booking["totalPrice"],
+            "currency": booking["currency"],
         }
+        if booking["flight"].get("source") == "duffel":
+            response["note"] = (
+                "This reservation is recorded by Meridian Air only. The airline ticket has NOT "
+                "been issued yet (Duffel ordering is not enabled), so tell the traveler this is "
+                "a reservation reference, not an airline ticket."
+            )
 
         activity = {
             "id": tool_id,
@@ -912,3 +1248,35 @@ def execute_booking_tool(
     }
     state.tool_history.append(activity)
     return {"response": fallback_response, "activity": activity, "eventType": "tool_notice"}
+
+
+def execute_booking_tool(
+    state: SessionBookingState,
+    tool_name: str,
+    raw_args: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run a tool; an unexpected error becomes a tool error instead of ending the call."""
+    try:
+        return _execute_booking_tool_unchecked(state, tool_name, raw_args)
+    except Exception as exc:  # noqa: BLE001 - must never take down the voice session
+        logger.exception("Tool %s failed with args %r", tool_name, raw_args)
+        response = {
+            "ok": False,
+            "status": "tool_error",
+            "error": (
+                f"{tool_name} failed: {exc}. Apologize briefly, check the details with the "
+                "traveler and try again. Do not guess the result."
+            ),
+        }
+        activity = {
+            "id": f"tool_{int(time.time() * 1000)}_{secrets.token_hex(3)}",
+            "toolName": tool_name or "unknown",
+            "timestamp": _iso_now(),
+            "durationMs": 1,
+            "status": "error",
+            "args": raw_args or {},
+            "result": response,
+            "summary": f"{tool_name} failed: {exc}",
+        }
+        state.tool_history.append(activity)
+        return {"response": response, "activity": activity, "eventType": "tool_notice"}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 AIRPORTS: list[dict[str, Any]] = [
@@ -213,21 +214,44 @@ FEATURED_FLIGHTS: list[dict[str, Any]] = [
 _dynamic_flight_cache: dict[str, dict[str, Any]] = {}
 
 
-def resolve_airport(query: str) -> dict[str, str]:
-    cleaned = query.strip()
-    lower = cleaned.lower()
+def _airport_result(ap: dict[str, Any]) -> dict[str, str]:
+    return {"code": ap["code"], "city": ap["city"], "terminal": ap["hubTerminal"]}
+
+
+def find_known_airport(query: str) -> dict[str, str] | None:
+    """Return a served airport for the query, or None if it is not in the network.
+
+    Exact code/city/alias matches win first. Otherwise an alias must appear as a
+    whole word (so "la" matches "LA airport" but not "Atlanta" or "Dallas").
+    """
+    lower = " ".join(query.strip().lower().split())
+    if not lower:
+        return None
 
     for ap in AIRPORTS:
-        if (
-            ap["code"].lower() == lower
-            or ap["city"].lower() == lower
-            or any(lower == alias or alias in lower for alias in ap["aliases"])
-        ):
-            return {
-                "code": ap["code"],
-                "city": ap["city"],
-                "terminal": ap["hubTerminal"],
-            }
+        if lower in (ap["code"].lower(), ap["city"].lower()) or lower in ap["aliases"]:
+            return _airport_result(ap)
+
+    best: tuple[int, dict[str, Any]] | None = None
+    for ap in AIRPORTS:
+        for alias in ap["aliases"]:
+            if re.search(rf"(?<![a-z]){re.escape(alias)}(?![a-z])", lower):
+                # Prefer the longest alias so "new delhi" beats a shorter overlap.
+                if best is None or len(alias) > best[0]:
+                    best = (len(alias), ap)
+    return _airport_result(best[1]) if best else None
+
+
+def served_cities() -> list[str]:
+    return [f"{ap['city']} ({ap['code']})" for ap in AIRPORTS]
+
+
+def resolve_airport(query: str) -> dict[str, str]:
+    cleaned = query.strip()
+
+    known = find_known_airport(cleaned)
+    if known:
+        return known
 
     letters_only = "".join(ch for ch in cleaned if ch.isalpha()).upper()
     code = letters_only if len(letters_only) == 3 else (letters_only[:3] or "INT").ljust(3, "X")
@@ -258,8 +282,11 @@ def search_flight_inventory(
     cabin_class: str | None = None,
     nonstop_only: bool = False,
 ) -> list[dict[str, Any]]:
-    orig = resolve_airport(origin)
-    dest = resolve_airport(destination)
+    orig = find_known_airport(origin)
+    dest = find_known_airport(destination)
+    # Never invent flights to airports outside the network, or to the same airport.
+    if not orig or not dest or orig["code"] == dest["code"]:
+        return []
 
     results: list[dict[str, Any]] = [
         f
@@ -351,6 +378,12 @@ def search_flight_inventory(
         results.append(option)
 
     return results
+
+
+def remember_flights(flights: list[dict[str, Any]]) -> None:
+    """Keep searched flights (demo or live offers) so they can be selected by id or number."""
+    for f in flights:
+        _dynamic_flight_cache[f["id"]] = f
 
 
 def find_flight_by_id_or_number(query: str) -> dict[str, Any] | None:

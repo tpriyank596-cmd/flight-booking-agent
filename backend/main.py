@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -10,21 +11,22 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, WebSocket
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from google.genai import types
 from pydantic import BaseModel
 
+from . import duffel_client
 from .booking_engine import (
     SessionBookingState,
-    build_booking_system_instruction,
     cancel_booking_by_pnr,
     create_session_booking_state,
     execute_booking_tool,
     get_all_bookings,
-    get_booking_tool_declarations,
     get_missing_required_fields,
+    note_agent_output,
+    note_user_input,
 )
 from .flight_catalog import FEATURED_FLIGHTS, search_flight_inventory
-from .live_agent import create_gemini_client, handle_live_voice_websocket
+from .nvidia_llm import create_llm_client, get_nvidia_api_key, initial_messages, run_agent_turn
+from .nvidia_voice import handle_live_voice_websocket
 
 load_dotenv()
 
@@ -36,7 +38,7 @@ app = FastAPI(title="Meridian Air Voice Flight Booking API")
 
 @dataclass
 class TextChatSession:
-    history: list[types.Content] = field(default_factory=list)
+    history: list[dict[str, Any]] = field(default_factory=list)
     state: SessionBookingState = field(default_factory=create_session_booking_state)
 
 
@@ -64,7 +66,9 @@ def health_check() -> dict[str, Any]:
     return {
         "ok": True,
         "backend": "python",
-        "hasApiKey": bool(os.getenv("GEMINI_API_KEY")),
+        "hasApiKey": bool(get_nvidia_api_key()),
+        "llmProvider": "nvidia",
+        "flightData": "duffel" if duffel_client.is_enabled() else "demo",
     }
 
 
@@ -106,86 +110,53 @@ def reset_chat(body: ResetRequest) -> dict[str, Any]:
 
 
 @app.post("/api/chat")
-def chat_turn(body: ChatRequest) -> dict[str, Any]:
+async def chat_turn(body: ChatRequest) -> dict[str, Any]:
     user_message = body.message.strip()
     if not user_message:
         raise HTTPException(status_code=400, detail="Message is required.")
 
     session_id = body.sessionId.strip() or "default"
     chat_session = _get_or_create_text_session(session_id)
+    # The previous assistant reply was the readback, so this message is the answer.
+    note_user_input(chat_session.state)
     if body.uiConfirmed:
         chat_session.state.ui_confirmed = True
 
     try:
-        client = create_gemini_client()
+        client = create_llm_client()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    tools = [
-        types.Tool(
-            function_declarations=get_booking_tool_declarations(non_blocking=False)
-        )
-    ]
-
-    chat_session.history.append(
-        types.Content(role="user", parts=[types.Part.from_text(text=user_message)])
-    )
+    if not chat_session.history:
+        today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        chat_session.history = initial_messages(today_iso, voice=False)
+    base_len = len(chat_session.history)
+    chat_session.history.append({"role": "user", "content": user_message})
 
     new_activities: list[dict[str, Any]] = []
-    latest_flights: list[dict[str, Any]] | None = None
-    latest_booking: dict[str, Any] | None = None
-    reply_text = ""
+    latest: dict[str, Any] = {}
+
+    async def run_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(execute_booking_tool, chat_session.state, name, args)
+
+    async def on_tool_outcome(outcome: dict[str, Any]) -> None:
+        new_activities.append(outcome["activity"])
+        if "flights" in outcome:
+            latest["flights"] = outcome["flights"]
+        if "confirmedBooking" in outcome:
+            latest["confirmedBooking"] = outcome["confirmedBooking"]
 
     try:
-        for _ in range(6):
-            response = client.models.generate_content(
-                model="gemini-4-hydrogen",
-                contents=chat_session.history,
-                config=types.GenerateContentConfig(
-                    system_instruction=build_booking_system_instruction(today_iso),
-                    tools=tools,
-                    thinking_config=types.ThinkingConfig(
-                        thinking_level=types.ThinkingLevel.LOW
-                    ),
-                ),
-            )
-
-            candidates = response.candidates or []
-            if candidates and candidates[0].content:
-                chat_session.history.append(candidates[0].content)
-
-            calls = response.function_calls or []
-            if not calls:
-                reply_text = (response.text or "").strip()
-                break
-
-            response_parts: list[types.Part] = []
-            for call in calls:
-                call_name = call.name or "update_booking_draft"
-                call_args = dict(call.args or {})
-                outcome = execute_booking_tool(chat_session.state, call_name, call_args)
-                new_activities.append(outcome["activity"])
-                if "flights" in outcome:
-                    latest_flights = outcome["flights"]
-                if "confirmedBooking" in outcome:
-                    latest_booking = outcome["confirmedBooking"]
-
-                response_parts.append(
-                    types.Part(
-                        function_response=types.FunctionResponse(
-                            id=call.id,
-                            name=call_name,
-                            response=outcome["response"],
-                        )
-                    )
-                )
-
-            chat_session.history.append(
-                types.Content(role="user", parts=response_parts)
-            )
+        reply_text = await run_agent_turn(
+            client, chat_session.history, run_tool, on_tool_outcome=on_tool_outcome
+        )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        # Drop the half-finished turn so the history stays valid for the next message.
+        del chat_session.history[base_len:]
+        raise HTTPException(status_code=502, detail=f"NVIDIA model error: {exc}") from exc
+
+    if reply_text:
+        note_agent_output(chat_session.state)
 
     payload: dict[str, Any] = {
         "reply": reply_text or "I have updated your reservation details.",
@@ -195,10 +166,7 @@ def chat_turn(body: ChatRequest) -> dict[str, Any]:
         "toolActivities": new_activities,
         "bookings": get_all_bookings(),
     }
-    if latest_flights is not None:
-        payload["flights"] = latest_flights
-    if latest_booking is not None:
-        payload["confirmedBooking"] = latest_booking
+    payload.update(latest)
     return payload
 
 
