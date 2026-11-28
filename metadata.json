@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Air",
+  "description": "Voice AI flight booking concierge that gathers trip requirements, confirms itinerary details with the traveler, and executes flight reservations via tool calls.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
