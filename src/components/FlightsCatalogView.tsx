@@ -176,7 +176,7 @@ export function FlightsCatalogView({ onBookRouteByVoice }: FlightsCatalogViewPro
                       {flight.aircraft}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-semibold text-slate-900 whitespace-nowrap tabular-nums">
-                      ${flight.fares[cabin].toLocaleString('en-US')}
+                      ${(flight.fares[cabin] ?? 0).toLocaleString('en-US')}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <button

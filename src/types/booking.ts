@@ -18,8 +18,13 @@ export interface FlightOption {
   aircraft: string;
   terminal: string;
   gate: string;
-  fares: Record<CabinClass, number>;
-  seatsRemaining: number;
+  /** Demo flights have every cabin; live offers only the cabin that was searched. */
+  fares: Partial<Record<CabinClass, number>>;
+  /** Unknown (null) for live offers. */
+  seatsRemaining: number | null;
+  source?: 'duffel';
+  currency?: string;
+  totalAmount?: number;
 }
 
 export interface BookingDraft {

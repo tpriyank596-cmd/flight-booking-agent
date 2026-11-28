@@ -248,7 +248,8 @@ export function useVoiceBookingAgent() {
 
           if (type === 'audio' && typeof msg.data === 'string') {
             setAgentActivity('speaking');
-            playbackRef.current?.enqueuePcm24kBase64(msg.data, () => {
+            const sampleRate = typeof msg.sampleRate === 'number' ? msg.sampleRate : 24000;
+            playbackRef.current?.enqueuePcmBase64(msg.data, sampleRate, () => {
               if (voiceStatusRef.current === 'connected') {
                 setAgentActivity('listening');
               }
@@ -409,7 +410,7 @@ export function useVoiceBookingAgent() {
       if (!cleaned) return;
       setErrorMessage(null);
 
-      // If voice call is connected, inject directly into the live Gemini session
+      // If voice call is connected, inject directly into the live voice session
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         finalizeOpenTranscripts();
         setTranscript((prev) => [
@@ -431,7 +432,7 @@ export function useVoiceBookingAgent() {
         return;
       }
 
-      // Otherwise use REST /api/chat (gemini-4-hydrogen + identical booking tools)
+      // Otherwise use REST /api/chat (NVIDIA chat model + identical booking tools)
       setIsSendingText(true);
       setAgentActivity('thinking');
       setTranscript((prev) => [

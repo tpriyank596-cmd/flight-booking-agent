@@ -30,8 +30,13 @@ interface BookingDossierProps {
   onStartNewBooking: () => void;
 }
 
-function formatUsd(amount: number): string {
-  return `$${amount.toLocaleString('en-US')}`;
+function formatMoney(amount: number | undefined, currency = 'USD'): string {
+  if (typeof amount !== 'number') return '—';
+  try {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(amount);
+  } catch {
+    return `${amount.toLocaleString('en-US')} ${currency}`;
+  }
 }
 
 export function BookingDossier({
@@ -314,7 +319,7 @@ export function BookingDossier({
                   E-Ticket {activeBoardingPass.eTicketNumber}
                 </span>
                 <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                  Total Paid {formatUsd(activeBoardingPass.totalPrice)} USD
+                  Total Paid {formatMoney(activeBoardingPass.totalPrice, activeBoardingPass.currency)}
                 </span>
               </div>
             </div>
@@ -419,13 +424,15 @@ export function BookingDossier({
             <div className="space-y-2 text-xs">
               <div className="flex items-center justify-between text-slate-600">
                 <span>
-                  Base fare ({formatUsd(confirmationSummary.baseFarePerPassenger)} ×{' '}
+                  Base fare (
+                  {formatMoney(confirmationSummary.baseFarePerPassenger, confirmationSummary.currency)} ×{' '}
                   {confirmationSummary.passengers})
                 </span>
                 <span className="font-mono tabular-nums text-slate-900">
-                  {formatUsd(
+                  {formatMoney(
                     confirmationSummary.baseFarePerPassenger *
-                      confirmationSummary.passengers
+                      confirmationSummary.passengers,
+                    confirmationSummary.currency
                   )}
                 </span>
               </div>
@@ -433,20 +440,20 @@ export function BookingDossier({
                 <span>Checked baggage fee</span>
                 <span className="font-mono tabular-nums text-slate-900">
                   {confirmationSummary.baggageFee > 0
-                    ? formatUsd(confirmationSummary.baggageFee)
+                    ? formatMoney(confirmationSummary.baggageFee, confirmationSummary.currency)
                     : 'Included'}
                 </span>
               </div>
               <div className="flex items-center justify-between text-slate-600">
                 <span>Taxes & airport fees</span>
                 <span className="font-mono tabular-nums text-slate-900">
-                  {formatUsd(confirmationSummary.taxesAndFees)}
+                  {formatMoney(confirmationSummary.taxesAndFees, confirmationSummary.currency)}
                 </span>
               </div>
               <div className="pt-2.5 mt-2 border-t border-slate-200 flex items-center justify-between text-sm font-semibold text-slate-900">
                 <span>Total Due</span>
                 <span className="font-mono text-base tabular-nums">
-                  {formatUsd(confirmationSummary.totalPrice)} USD
+                  {formatMoney(confirmationSummary.totalPrice, confirmationSummary.currency)}
                 </span>
               </div>
             </div>
@@ -547,7 +554,10 @@ export function BookingDossier({
                 <div className="space-y-2.5">
                   {matchedFlights.map((flight) => {
                     const isSelected = draft.selectedFlightId === flight.id;
-                    const price = flight.fares[activeCabin] ?? flight.fares.Economy;
+                    const price =
+                      flight.fares[activeCabin] ??
+                      flight.fares.Economy ??
+                      Object.values(flight.fares)[0];
                     return (
                       <button
                         key={flight.id}
@@ -578,7 +588,7 @@ export function BookingDossier({
                             )}
                           </div>
                           <span className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
-                            {formatUsd(price)}
+                            {formatMoney(price, flight.currency)}
                           </span>
                         </div>
 
@@ -593,7 +603,12 @@ export function BookingDossier({
                         </div>
 
                         <div className="mt-1.5 text-xs text-slate-500">
-                          {flight.aircraft} · {flight.seatsRemaining} seats left
+                          {[
+                            flight.aircraft,
+                            flight.seatsRemaining != null ? `${flight.seatsRemaining} seats left` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </div>
                       </button>
                     );
